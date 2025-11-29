@@ -1,0 +1,563 @@
+/************************************************************
+ * TERRARIUM MONITORING SYSTEM – KOMPLETTES PROJEKT
+ *
+ * Hardware:
+ *  - ESP32
+ *  - DHT22 (Temp / Luftfeuchte)
+ *  - SCD41 (CO2 / Temp / Luftfeuchte, I2C)
+ *  - TSL2591 (Licht, I2C)
+ *  - 5x kapazitive Bodenfeuchtesensoren (analog)
+ *  - SH1106 OLED 128x64 (I2C, U8g2)
+ *  - Taster (Seitenwechsel)
+ *  - SD-Kartenmodul (CSV-Logging stündlich, Tagesdateien)
+ *
+ * Funktionen:
+ *  - Zyklisches Messen aller Sensoren
+ *  - Darstellung auf 5 OLED-Seiten
+ *  - Min-/Max-Werte aller relevanten Größen
+ *  - Stündliches CSV-Logging mit Datum/Zeit
+ *  - Neue Logdatei pro Tag
+ *
+ * Hinweis: Für korrekte Zeitstempel (time()) sollte die ESP32-Zeit
+ *          über NTP oder manuelle Setzung initialisiert werden.
+ ************************************************************/
+
+#include <Wire.h>
+#include <DHT.h>
+#include <Adafruit_SCD4X.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_TSL2591.h>
+#include <U8g2lib.h>
+#include <SPI.h>
+#include <SD.h>
+#include <time.h>   // für time(), struct tm etc.
+
+// -------------------- PIN-DEFINITIONEN ----------------------
+
+// I2C-Bus
+#define SDA_PIN   21
+#define SCL_PIN   22
+
+// DHT22
+#define DHTPIN    4
+#define DHTTYPE   DHT22
+
+// Bodenfeuchte (5 analoge Eingänge)
+const int soilPins[5] = {32, 33, 34, 35, 36};
+
+// Button für Seitenwechsel
+const int buttonPin   = 25;
+
+// SD-Kartenmodul (Chip Select)
+#define SD_CS      5
+
+// -------------------- OBJEKTINSTANZEN -----------------------
+
+// DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+// CO2-Sensor SCD41
+Adafruit_SCD4X scd4x;
+
+// Licht-Sensor TSL2591
+Adafruit_TSL2591 tsl = Adafruit_TSL2591(2591);
+
+// OLED Display SH1106, Hardware-I2C
+U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+
+// -------------------- STATUS/LOGIK-VARIABLEN ----------------
+
+// Display-Seiten-Logik
+uint8_t currentPage = 0;         // 0..4 (5 Seiten)
+const uint8_t NUM_PAGES = 5;
+
+// Button-Entprellung
+bool lastButtonState = HIGH;     // INPUT_PULLUP → nicht gedrückt = HIGH
+unsigned long lastDebounceTime = 0;
+const unsigned long debounceDelay = 200;  // ms
+
+// Messwerte
+float dhtTemp = NAN;
+float dhtHum  = NAN;
+
+float scdTemp = NAN;
+float scdHum  = NAN;
+uint16_t co2ppm = 0;
+
+float luxValue = NAN;
+
+int   soilRaw[5]     = {0, 0, 0, 0, 0};
+int   soilPercent[5] = {0, 0, 0, 0, 0};
+
+// Bodenfeuchte-Kalibrierung (Rohwerte → 0–100 %)
+int soilDry = 3000;   // typischer Rohwert bei trockenem Boden
+int soilWet = 1300;   // typischer Rohwert bei sehr nassem Boden
+
+// Min/Max-Tracking
+float min_dhtTemp =  999.0, max_dhtTemp = -999.0;
+float min_dhtHum  =  999.0, max_dhtHum  = -999.0;
+
+float min_scdTemp =  999.0, max_scdTemp = -999.0;
+float min_scdHum  =  999.0, max_scdHum  = -999.0;
+
+uint16_t min_co2  = 65535, max_co2  = 0;
+float    min_lux  = 1e9,   max_lux  = -1.0;
+
+int min_soil[5] = {100, 100, 100, 100, 100};
+int max_soil[5] = {0,   0,   0,   0,   0};
+
+// Logging-Variablen
+unsigned long lastLogTime = 0;
+const unsigned long LOG_INTERVAL = 3600000UL;  // 1 Stunde in Millisekunden
+
+String currentLogFile = "";
+int    lastDay        = -1;
+
+// -------------------- HILFSFUNKTIONEN ------------------------
+
+/**
+ * Liefert den Dateinamen für die aktuelle Tages-Logdatei.
+ * Format: YYYY-MM-DD_terrarium.csv
+ */
+String getLogFileName() {
+  time_t now = time(nullptr);
+  struct tm *t = localtime(&now);
+
+  char filename[32];
+  if (t) {
+    sprintf(filename, "%04d-%02d-%02d_terrarium.csv",
+            t->tm_year + 1900,
+            t->tm_mon + 1,
+            t->tm_mday);
+  } else {
+    // Fallback, falls Zeit nicht gesetzt ist
+    sprintf(filename, "0000-00-00_terrarium.csv");
+  }
+  return String(filename);
+}
+
+/**
+ * Schreibt den Header in eine neue CSV-Datei.
+ */
+void writeCsvHeader(File &file) {
+  file.println(
+    "Timestamp;CO2;Temp_DHT;RH_DHT;Temp_SCD;RH_SCD;Lux;"
+    "Soil1;Soil2;Soil3;Soil4;Soil5"
+  );
+}
+
+/**
+ * Schreibt eine Datenzeile in die aktuelle CSV-Datei.
+ */
+void writeCsvRow() {
+  if (currentLogFile == "") return;
+
+  File f = SD.open(currentLogFile, FILE_APPEND);
+  if (!f) {
+    Serial.println("Konnte Logdatei nicht öffnen!");
+    return;
+  }
+
+  time_t now = time(nullptr);
+  struct tm *t = localtime(&now);
+  char timestamp[32];
+
+  if (t) {
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", t);
+  } else {
+    // Fallback-Zeitstempel
+    strcpy(timestamp, "0000-00-00 00:00:00");
+  }
+
+  f.print(timestamp); f.print(";");
+
+  f.print(co2ppm);  f.print(";");
+  f.print(dhtTemp); f.print(";");
+  f.print(dhtHum);  f.print(";");
+  f.print(scdTemp); f.print(";");
+  f.print(scdHum);  f.print(";");
+  f.print(luxValue);f.print(";");
+
+  for (int i = 0; i < 5; i++) {
+    f.print(soilPercent[i]);
+    if (i < 4) f.print(";");
+  }
+  f.println();
+
+  f.close();
+  Serial.println("CSV-Logzeile geschrieben.");
+}
+
+/**
+ * Steuert Tageswechsel und stündliches Logging.
+ */
+void handleLogging() {
+  // aktuelle Zeit ermitteln
+  time_t now = time(nullptr);
+  struct tm *t = localtime(&now);
+
+  // Wenn Zeit nicht initialisiert → nichts loggen
+  if (!t) return;
+
+  // Tageswechsel prüfen
+  if (t->tm_mday != lastDay) {
+    lastDay = t->tm_mday;
+
+    currentLogFile = getLogFileName();
+
+    File f = SD.open(currentLogFile, FILE_WRITE);
+    if (f) {
+      writeCsvHeader(f);
+      f.close();
+      Serial.print("Neue Logdatei angelegt: ");
+      Serial.println(currentLogFile);
+    } else {
+      Serial.println("Fehler: Konnte neue Logdatei nicht erzeugen!");
+    }
+  }
+
+  // Stündliches Logging (über millis() gesteuert)
+  if (millis() - lastLogTime >= LOG_INTERVAL) {
+    lastLogTime = millis();
+    writeCsvRow();
+  }
+}
+
+/**
+ * Aktualisiert Min- und Max-Werte auf Basis der aktuellen Messwerte.
+ */
+void updateMinMax() {
+  // DHT
+  if (!isnan(dhtTemp)) {
+    if (dhtTemp < min_dhtTemp) min_dhtTemp = dhtTemp;
+    if (dhtTemp > max_dhtTemp) max_dhtTemp = dhtTemp;
+  }
+  if (!isnan(dhtHum)) {
+    if (dhtHum < min_dhtHum) min_dhtHum = dhtHum;
+    if (dhtHum > max_dhtHum) max_dhtHum = dhtHum;
+  }
+
+  // SCD41
+  if (!isnan(scdTemp)) {
+    if (scdTemp < min_scdTemp) min_scdTemp = scdTemp;
+    if (scdTemp > max_scdTemp) max_scdTemp = scdTemp;
+  }
+  if (!isnan(scdHum)) {
+    if (scdHum < min_scdHum) min_scdHum = scdHum;
+    if (scdHum > max_scdHum) max_scdHum = scdHum;
+  }
+
+  if (co2ppm > 0) {
+    if (co2ppm < min_co2) min_co2 = co2ppm;
+    if (co2ppm > max_co2) max_co2 = co2ppm;
+  }
+
+  // Licht
+  if (!isnan(luxValue)) {
+    if (luxValue < min_lux) min_lux = luxValue;
+    if (luxValue > max_lux) max_lux = luxValue;
+  }
+
+  // Bodenfeuchte
+  for (int i = 0; i < 5; i++) {
+    if (soilPercent[i] < min_soil[i]) min_soil[i] = soilPercent[i];
+    if (soilPercent[i] > max_soil[i]) max_soil[i] = soilPercent[i];
+  }
+}
+
+/**
+ * Liest DHT22 aus.
+ */
+void readDHT() {
+  dhtTemp = dht.readTemperature();   // °C
+  dhtHum  = dht.readHumidity();      // %
+}
+
+/**
+ * Liest SCD41 aus (CO2, Temp, RH).
+ */
+void readSCD41() {
+  uint16_t dataReady;
+  if (!scd4x.getDataReadyStatus(&dataReady)) return;
+
+  if (dataReady & 0x07FF) {
+    uint16_t co2;
+    float temperature;
+    float humidity;
+
+    if (!scd4x.readMeasurement(co2, temperature, humidity)) {
+      return;
+    }
+
+    if (co2 == 0) return; // ungültige Messung ignorieren
+
+    co2ppm  = co2;
+    scdTemp = temperature;
+    scdHum  = humidity;
+  }
+}
+
+/**
+ * Liest TSL2591 aus (Lux).
+ */
+void readTSL2591() {
+  sensors_event_t event;
+  tsl.getEvent(&event);
+  if (event.light) {
+    luxValue = event.light;
+  } else {
+    luxValue = NAN;
+  }
+}
+
+/**
+ * Liest alle Bodenfeuchtesensoren aus und wandelt in Prozent um.
+ */
+void readSoil() {
+  for (int i = 0; i < 5; i++) {
+    soilRaw[i] = analogRead(soilPins[i]);
+    int mapped = map(soilRaw[i], soilDry, soilWet, 0, 100);
+    soilPercent[i] = constrain(mapped, 0, 100);
+  }
+}
+
+/**
+ * Button-Handling mit Entprellung und Seitenwechsel.
+ */
+void handleButton() {
+  bool reading = digitalRead(buttonPin);
+
+  if (reading != lastButtonState) {
+    // Zustandsänderung erkannt → Entprellzeit prüfen
+    if (millis() - lastDebounceTime > debounceDelay) {
+      lastDebounceTime = millis();
+      lastButtonState = reading;
+
+      // Button wird bei INPUT_PULLUP gegen GND geschaltet → LOW = gedrückt
+      if (reading == LOW) {
+        currentPage = (currentPage + 1) % NUM_PAGES;
+      }
+    }
+  }
+}
+
+// -------------------- DISPLAY-SEITEN ------------------------
+
+/**
+ * Seite 1: DHT22 – Temperatur & Luftfeuchte
+ */
+void drawPage_DHT() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_tf);
+
+  char buf[32];
+
+  u8g2.drawStr(0, 12, "Seite 1: DHT22");
+
+  snprintf(buf, sizeof(buf), "T Luft: %.1f C", dhtTemp);
+  u8g2.drawStr(0, 30, buf);
+
+  snprintf(buf, sizeof(buf), "RH Luft: %.1f %%", dhtHum);
+  u8g2.drawStr(0, 46, buf);
+
+  u8g2.sendBuffer();
+}
+
+/**
+ * Seite 2: SCD41 – CO2, Temperatur & Luftfeuchte
+ */
+void drawPage_SCD41() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_tf);
+
+  char buf[32];
+
+  u8g2.drawStr(0, 12, "Seite 2: SCD41");
+
+  snprintf(buf, sizeof(buf), "CO2: %u ppm", co2ppm);
+  u8g2.drawStr(0, 28, buf);
+
+  snprintf(buf, sizeof(buf), "T: %.1f C", scdTemp);
+  u8g2.drawStr(0, 44, buf);
+
+  snprintf(buf, sizeof(buf), "RH: %.1f %%", scdHum);
+  u8g2.drawStr(0, 60, buf);
+
+  u8g2.sendBuffer();
+}
+
+/**
+ * Seite 3: Licht – TSL2591 Lux-Wert
+ */
+void drawPage_Light() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_tf);
+
+  char buf[32];
+
+  u8g2.drawStr(0, 14, "Seite 3: Licht");
+
+  if (!isnan(luxValue)) {
+    snprintf(buf, sizeof(buf), "Lux: %.1f lx", luxValue);
+  } else {
+    snprintf(buf, sizeof(buf), "Lux: n/a");
+  }
+  u8g2.drawStr(0, 34, buf);
+
+  u8g2.sendBuffer();
+}
+
+/**
+ * Seite 4: Bodenfeuchte – 5 Sensoren in Prozent
+ */
+void drawPage_Soil() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_tf);
+
+  char buf[32];
+  u8g2.drawStr(0, 12, "Seite 4: Boden [%]");
+
+  for (int i = 0; i < 5; i++) {
+    snprintf(buf, sizeof(buf), "S%d: %3d %%", i + 1, soilPercent[i]);
+    int y = 28 + i * 8;
+    if (y <= 62) {
+      u8g2.drawStr(0, y, buf);
+    }
+  }
+
+  u8g2.sendBuffer();
+}
+
+/**
+ * Seite 5: Min-/Max-Dashboard
+ */
+void drawPage_MinMax() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_tf);
+
+  char buf[40];
+  u8g2.drawStr(0, 12, "Seite 5: Min/Max");
+
+  snprintf(buf, sizeof(buf), "T: %.1f / %.1f C", min_dhtTemp, max_dhtTemp);
+  u8g2.drawStr(0, 28, buf);
+
+  snprintf(buf, sizeof(buf), "RH: %.0f / %.0f %%", min_dhtHum, max_dhtHum);
+  u8g2.drawStr(0, 38, buf);
+
+  snprintf(buf, sizeof(buf), "CO2: %u / %u", min_co2, max_co2);
+  u8g2.drawStr(0, 48, buf);
+
+  snprintf(buf, sizeof(buf), "Lux: %.0f / %.0f", min_lux, max_lux);
+  u8g2.drawStr(0, 58, buf);
+
+  u8g2.sendBuffer();
+}
+
+/**
+ * Wählt je nach currentPage die passende Anzeige-Funktion.
+ */
+void drawCurrentPage() {
+  switch (currentPage) {
+    case 0: drawPage_DHT();    break;
+    case 1: drawPage_SCD41();  break;
+    case 2: drawPage_Light();  break;
+    case 3: drawPage_Soil();   break;
+    case 4: drawPage_MinMax(); break;
+  }
+}
+
+// -------------------- SETUP & LOOP --------------------------
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  // I2C starten
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  // Sensor-Initialisierung
+  dht.begin();
+
+  if (!scd4x.begin()) {
+    Serial.println("SCD4X nicht gefunden!");
+  } else {
+    scd4x.setAutomaticSelfCalibration(true);
+    scd4x.startPeriodicMeasurement(); // Messzyklus ~5s
+  }
+
+  if (!tsl.begin()) {
+    Serial.println("TSL2591 nicht gefunden!");
+  } else {
+    tsl.setGain(TSL2591_GAIN_MED);
+    tsl.setTiming(TSL2591_INTEGRATIONTIME_100MS);
+  }
+
+  // Bodenfeuchte-Pins
+  for (int i = 0; i < 5; i++) {
+    pinMode(soilPins[i], INPUT);
+  }
+
+  // Button
+  pinMode(buttonPin, INPUT_PULLUP);
+
+  // SD-Karte
+  if (!SD.begin(SD_CS)) {
+    Serial.println("SD-Karte nicht gefunden oder Fehler!");
+  } else {
+    Serial.println("SD-Karte erkannt.");
+  }
+
+  // Zeit initialisieren (optional NTP; hier nur Platzhalter)
+  // configTime(3600, 0, "pool.ntp.org"); // Beispiel (GMT+1)
+
+  // OLED
+  u8g2.begin();
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x13_tf);
+  u8g2.drawStr(0, 20, "Terrarium Monitor");
+  u8g2.drawStr(0, 40, "Systemstart...");
+  u8g2.sendBuffer();
+}
+
+/**
+ * Hauptschleife:
+ *  - Button abfragen
+ *  - Sensoren auslesen
+ *  - Min/Max aktualisieren
+ *  - Display aktualisieren
+ *  - Logging steuern
+ */
+void loop() {
+  // 1) Button / Navigation
+  handleButton();
+
+  // 2) Sensoren auslesen
+  readDHT();
+  readSCD41();
+  readTSL2591();
+  readSoil();
+
+  // 3) Min/Max-Tracking aktualisieren
+  updateMinMax();
+
+  // 4) Aktuelle Seite zeichnen
+  drawCurrentPage();
+
+  // 5) Logging (stündlich + Tagesdatei)
+  handleLogging();
+
+  // 6) Debug-Output auf Serial (optional)
+  Serial.println("---- Messwerte ----");
+  Serial.print("DHT T: "); Serial.print(dhtTemp); Serial.print(" C, RH: "); Serial.println(dhtHum);
+  Serial.print("SCD41 CO2: "); Serial.print(co2ppm); Serial.print(" ppm, T: ");
+  Serial.print(scdTemp); Serial.print(" C, RH: "); Serial.println(scdHum);
+  Serial.print("Licht: "); Serial.print(luxValue); Serial.println(" lx");
+  for (int i = 0; i < 5; i++) {
+    Serial.print("Soil "); Serial.print(i+1); Serial.print(": ");
+    Serial.print(soilPercent[i]); Serial.println(" %");
+  }
+  Serial.println("-------------------");
+
+  // 7) Zyklischer Delay (2 Sekunden)
+  delay(2000);
+}
